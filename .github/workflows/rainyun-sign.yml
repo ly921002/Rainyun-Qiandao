@@ -1,89 +1,87 @@
-name: Rainyun 自动签到
+name: 雨云自动签到
 
 on:
   schedule:
-    - cron: '0 2 * * *'  # UTC+8 12点执行
-  workflow_dispatch:  # 允许手动触发
+    # 每天 UTC 02:00（北京时间 10:00）执行；GitHub 定时任务可能延迟数分钟到数小时
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      reward:
+        description: '签到奖励类型'
+        required: false
+        default: 'point'
+        type: choice
+        options:
+          - point
+          - ticket
+
+concurrency:
+  group: rainyun-sign
+  cancel-in-progress: false
 
 jobs:
   sign-in:
-    runs-on: ubuntu-24.04 
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v3
-      
-      - name: 设置Python
-        uses: actions/setup-python@v4
+      - uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.9'
-      
-      - name: 缓存Python依赖
-        uses: actions/cache@v3
+          python-version: '3.11'
+
+      - name: 缓存 pip
+        uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-python-${{ hashFiles('**/requirements.txt') }}
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
           restore-keys: |
-            ${{ runner.os }}-python-
-      
+            ${{ runner.os }}-pip-
+
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-      
-      # 移除Chrome浏览器缓存，因为缓存系统目录可能导致权限问题
-      # 使用webdriver-manager自动管理ChromeDriver，无需缓存
-      
-      - name: 安装Chrome和ChromeDriver
+
+      # 人机验证（Cap）需要真实渲染环境，无头 Chrome 会被判为自动化，
+      # 这里用 xvfb 提供虚拟显示，让 Chrome 以有头模式运行。
+      - name: 安装 Chrome 与 xvfb
         run: |
           sudo apt-get update
-          sudo apt-get install -y google-chrome-stable curl unzip
-          # 使用webdriver-manager自动管理ChromeDriver版本
-          pip install webdriver-manager chromedriver-binary-auto
-      
-      - name: 确保temp目录存在
-        run: mkdir -p temp
-      
-      - name: 执行签到脚本
-       # 开启debug查看完整过程
-        run: DEBUG=true HEADLESS=false python rainyun.py python rainyun.py
+          sudo apt-get install -y wget gnupg xvfb fonts-noto-cjk
+          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
+
+      - name: 执行签到
         env:
-          # 请在GitHub仓库的Settings > Secrets and variables > Actions中设置这些密钥
           RAINYUN_USER: ${{ secrets.RAINYUN_USER }}
           RAINYUN_PASS: ${{ secrets.RAINYUN_PASS }}
-          # 1. Push+ 微信推送（已配置，保留）
+          REWARD: ${{ inputs.reward || 'point' }}
+          HEADLESS: 'false'
+          MAX_RETRIES: '2'
+          CAP_CLICK_RETRIES: '4'
+          CHECKIN_TIMEOUT: '120'
+          # 以下为可选推送渠道，未配置时自动跳过通知
           PUSH_PLUS_TOKEN: ${{ secrets.PUSH_PLUS_TOKEN }}
-          PUSH_PLUS_USER: ${{ secrets.PUSH_PLUS_USER }}  # 可选：群组编码
-
-          # 2. SMTP 邮件推送（重点补充，你已配置 Secrets）
+          PUSH_PLUS_USER: ${{ secrets.PUSH_PLUS_USER }}
           SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
           SMTP_SSL: ${{ secrets.SMTP_SSL }}
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           SMTP_NAME: ${{ secrets.SMTP_NAME }}
-
-          # 3. Bark（iOS 推送）- 可选配置
-          BARK_PUSH: ${{ secrets.BARK_PUSH }}  # 设备码或完整 URL
-
-          # 4. 钉钉机器人推送 - 可选配置
+          BARK_PUSH: ${{ secrets.BARK_PUSH }}
           DD_BOT_SECRET: ${{ secrets.DD_BOT_SECRET }}
           DD_BOT_TOKEN: ${{ secrets.DD_BOT_TOKEN }}
-
-          # 5. 飞书机器人推送 - 可选配置
-          FSKEY: ${{ secrets.FSKEY }}  # 飞书 Webhook 密钥
-
-          # 6. Telegram 机器人推送 - 可选配置
+          FSKEY: ${{ secrets.FSKEY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_USER_ID: ${{ secrets.TG_USER_ID }}
+          PUSH_KEY: ${{ secrets.PUSH_KEY }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: xvfb-run -a --server-args="-screen 0 1260x900x24" python rainyun.py
 
-          # 7. Server 酱推送 - 可选配置
-          PUSH_KEY: ${{ secrets.PUSH_KEY }}  # Server 酱密钥（兼容旧版/Turbo版）
-          
-          # 设置无头模式环境变量
-          HEADLESS: "true"
-          # 启用调试日志
-          DEBUG: "false"
-          # 确保使用系统路径中的ChromeDriver
-          CHROMEDRIVER_PATH: "chromedriver"
-      
       - name: 清理临时文件
+        if: always()
         run: rm -rf temp
-        if: always()  # 即使前面步骤失败也执行清理

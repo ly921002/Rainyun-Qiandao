@@ -1,507 +1,506 @@
+"""雨云自动签到（2026-12 新版 Cap 人机验证流程）。
+
+雨云在 2026-12 前后重做了签到：
+  * 签到入口从「领取奖励」链接改成 ``button.daily-check-in-task`` 独立按钮，
+    点击后弹出签到弹窗，需要在弹窗里二选一（500 积分 / 抽奖券）。
+  * 提交接口变成 ``POST /user/reward/tasks``，body 为
+    ``{"task_name": "每日签到", "reward": "point", "cap_token": "..."}``；
+    缺 cap_token 时返回 ``400 / code=10004 验证码校验失败``。
+  * cap_token 由 cap.rainyun.cn（sitekey ``d70bd4ba88``）签发，需要解
+    4 个 hashwx PoW 并附带 instrumentation 行为指纹（鼠标轨迹、环境检测）。
+
+因此旧版「ddddocr 识别腾讯 tcaptcha 拼图」的代码已完全失效，本文件重写为：
+用真实 Chrome + CDP 驱动页面，让页面自己的前端逻辑去完成 PoW 与提交，
+脚本只负责用人类鼠标轨迹点掉 Cap 的验证按钮。
+
+环境变量：
+  RAINYUN_USER / RAINYUN_PASS  账号密码，多账号用换行分隔且数量一致
+  REWARD                      point（500 积分，默认）| ticket（抽奖券）
+  HEADLESS                    true 时无头运行（Cap 极可能失败，仅兜底）
+  DEBUG                       true 时保留浏览器窗口并打印更多日志
+  MAX_RETRIES                 单个账号失败重试次数，默认 2
+  CHECKIN_ACCOUNT_INDEX       只跑第 N 个账号（1 起，0 表示全部）
+  CAP_CLICK_RETRIES           Cap 验证按钮最多重点几次，默认 4
+  CHECKIN_TIMEOUT             Cap 验证等待秒数，默认 120
+  NOTIFY_ENABLED / NOTIFY_ONLY_FAILURE  通知开关
+"""
+
+import json
 import logging
 import os
 import random
-import re
-import time
-import subprocess
 import sys
+import time
+from datetime import datetime, timedelta, timezone
 
-import cv2
-import ddddocr
-import requests
-from selenium import webdriver
-from selenium.common import TimeoutException
-from selenium.webdriver import ActionChains
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.chrome.webdriver import WebDriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.wait import WebDriverWait
+from cdp_client import Chrome
 
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except Exception:
     pass
-# --- 修复1：正确的 webdriver_manager 导入 ---
+
 try:
-    from webdriver_manager.chrome import ChromeDriverManager
+    from notify import send as notify_send
+except Exception:  # pragma: no cover
+    notify_send = None
+
+logger = logging.getLogger(__name__)
+
+API = 'https://api.v2.rainyun.com'
+LOGIN_URL = 'https://app.rainyun.com/auth/login'
+EARN_URL = 'https://app.rainyun.com/account/reward/earn'
+
+# 页面结构常量（与 3545.*.js 里的 DailyCheckIn 组件保持一致）
+TASK_BTN = 'button.daily-check-in-task'
+REWARD_BTN = 'button.daily-check-in__reward'
+MODAL_TITLE = '.daily-check-in__title'
+MODAL_STATUS = '.daily-check-in__status'
+TOAST_SEL = '.el-message, .toast, [role=alert], .Vue-Toastification__toast'
+
+REWARD_TYPES = {'point': 0, 'ticket': 1}
+
+
+def _env_int(name, default, minimum=0):
     try:
-        from webdriver_manager.core.utils import ChromeType
-    except ImportError:
-        try:
-            from webdriver_manager.chrome import ChromeType
-        except ImportError:
-            ChromeType = None
-except ImportError:
-    print("webdriver_manager未安装，将使用备用方式")
-    ChromeDriverManager = None
-    ChromeType = None
-
-# --- 修复2：确保 notify 正常导入 ---
-try:
-    from notify import send
-    print("已加载通知模块 (notify.py)")
-except ImportError:
-    print("警告: 未找到 notify.py，将无法发送通知。")
-    def send(*args, **kwargs):
-        pass
+        value = int(os.environ.get(name, '') or default)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
 
 
-def init_selenium(debug=False, headless=False):
-    ops = webdriver.ChromeOptions()
-    if headless or os.environ.get("GITHUB_ACTIONS", "false") == "true":
-        for option in ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']:
-            ops.add_argument(option)
-    ops.add_argument('--window-size=1920,1080')
-    ops.add_argument('--disable-blink-features=AutomationControlled')
-    ops.add_argument('--no-proxy-server')
-    ops.add_argument('--lang=zh-CN')
-    
-    is_github_actions = os.environ.get("GITHUB_ACTIONS", "false") == "true"
-    if debug and not is_github_actions:
-        ops.add_experimental_option("detach", True)
-    
+def mask_account(name):
+    if not name:
+        return '***'
+    if len(name) <= 4:
+        return name[0] + '***'
+    if len(name) <= 8:
+        return name[:2] + '***' + name[-1]
+    return name[:3] + '***' + name[-4:]
+
+
+def beijing_now():
+    return datetime.now(timezone.utc) + timedelta(hours=8)
+
+
+# ---------------------------------------------------------------- 页面读取工具
+
+def read_tasks(tab):
+    """通过页面上下文读任务列表（自动带 Cookie / CSRF）。"""
+    result = tab.fetch_json(f'{API}/user/reward/tasks')
+    if not isinstance(result, dict):
+        return None, '接口返回异常'
+    if result.get('status') != 200:
+        return None, f"HTTP {result.get('status')} {str(result.get('json') or result.get('text'))[:80]}"
+    payload = result.get('json') or {}
+    if payload.get('code') != 200:
+        return None, f"code={payload.get('code')} {payload.get('message', '')}"
+    return payload.get('data') or [], ''
+
+
+def find_checkin_task(tasks):
+    for task in tasks or []:
+        if task.get('Name') == '每日签到':
+            return task
+    return None
+
+
+def read_points(tab):
+    result = tab.fetch_json(f'{API}/user/?no_cache=true')
     try:
-        if ChromeDriverManager:
-            if ChromeType and hasattr(ChromeType, 'GOOGLE'):
-                manager = ChromeDriverManager(chrome_type=ChromeType.GOOGLE)
-            else:
-                manager = ChromeDriverManager()
-            driver_path = manager.install()
-            service = Service(driver_path)
-            driver = webdriver.Chrome(service=service, options=ops)
-            return driver
-    except Exception as e:
-        print(f"webdriver-manager失败: {e}")
-
-    # 备用方案
-    try:
-        driver = webdriver.Chrome(options=ops)
-        return driver
+        data = (result.get('json') or {}).get('data') or {}
+        total = int(data.get('Points') or 0) + int(data.get('PointsFromProduct') or 0)
+        return total
     except Exception:
-        pass
-        
-    raise Exception("无法初始化Selenium WebDriver")
+        return None
 
-def download_image(url, filename):
-    os.makedirs("temp", exist_ok=True)
+
+def read_toasts(tab):
     try:
-        response = requests.get(url, timeout=10, proxies={"http": None, "https": None}, verify=False)
-        if response.status_code == 200:
-            with open(os.path.join("temp", filename), "wb") as f:
-                f.write(response.content)
+        return [t for t in (tab.eval(
+            f'[...document.querySelectorAll({json.dumps(TOAST_SEL)})]'
+            '.map(function(e){return (e.innerText||"").trim()}).filter(Boolean)') or []) if t]
+    except Exception:
+        return []
+
+
+def read_modal_state(tab):
+    """返回弹窗标题、副标题与 cap-widget 状态。"""
+    script = '''(function(){
+        var t = document.querySelector(%s);
+        var s = document.querySelector(%s);
+        var w = document.querySelector('cap-widget');
+        var box = null, label = '', state = null;
+        if (w && w.getClientRects().length) {
+            var r = w.getBoundingClientRect();
+            box = {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};
+            var root = w.shadowRoot;
+            if (root) {
+                var cap = root.querySelector('.captcha');
+                state = cap ? cap.getAttribute('data-state') : null;
+                var lab = root.querySelector('.label.active');
+                label = lab ? (lab.textContent || '').trim() : '';
+            }
+        }
+        return {title: t ? (t.textContent || '').trim() : '',
+                status: s ? (s.textContent || '').trim() : '',
+                token: (w && w.token) ? String(w.token) : null,
+                cap: box, capState: state, capLabel: label,
+                task: (document.querySelector('%s') || {}).innerText || ''};
+    })()''' % (json.dumps(MODAL_TITLE), json.dumps(MODAL_STATUS), TASK_BTN)
+    try:
+        return tab.eval(script) or {}
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------- 登录
+
+CAP_VISIBLE = ("(function(){var w=document.querySelector('cap-widget');"
+               "return !!(w && w.getClientRects().length);})()")
+
+
+def solve_cap(tab, label='人机验证', retries=4, wait_seconds=90, stop_when=None):
+    """点击页面上的 Cap 人机验证按钮，直到拿到 token 或判定失败。
+
+    页面拿到 token 后会自己重发业务请求（登录 / 签到），这里只负责把验证做掉。
+    ``stop_when`` 是 JS 表达式，为真时提前结束（例如已跳转到面板）。
+    """
+    for attempt in range(1, retries + 1):
+        state = read_modal_state(tab)
+        if state.get('token'):
+            return state['token']
+        cap = state.get('cap')
+        if not cap:
+            if not tab.wait_for(CAP_VISIBLE, timeout=8):
+                return None
+            continue
+
+        logger.info(f'{label}：第 {attempt}/{retries} 次点击验证按钮'
+                    f'（{state.get("capLabel") or "点击验证"}）')
+        tab.human_click(cap['x'], cap['y'])
+
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            time.sleep(2)
+            if stop_when and tab.eval(stop_when):
+                return None
+            state = read_modal_state(tab)
+            if state.get('token'):
+                logger.info(f'{label}：验证通过，cap_token 长度 {len(state["token"])}')
+                return state['token']
+            toasts = read_toasts(tab)
+            if state.get('capState') == 'error' or any('人机验证失败' in t for t in toasts):
+                logger.warning(f'{label}：验证失败，准备重试')
+                break
+            if not state.get('cap'):
+                return None
+        time.sleep(random.uniform(1.0, 2.0))
+    return None
+
+
+def login(tab, user, pwd, cap_retries=4, cap_timeout=90):
+    tab.goto(LOGIN_URL, wait=4)
+    if not tab.wait_for('!!document.querySelector(\'input[name="login-field"]\')', timeout=40):
+        raise RuntimeError('登录页未加载完成')
+
+    if not tab.set_input('input[name="login-field"]', user):
+        raise RuntimeError('用户名输入失败')
+    if not tab.set_input('input[name="login-password"]', pwd):
+        raise RuntimeError('密码输入失败')
+    time.sleep(random.uniform(0.3, 0.7))
+    tab.eval('document.querySelector(\'button[type="submit"]\').click()')
+
+    on_dashboard = "location.href.indexOf('/dashboard') >= 0"
+    deadline = time.time() + 45
+    solved = False
+    while time.time() < deadline:
+        time.sleep(1.5)
+        if tab.eval(on_dashboard):
             return True
-        return False
-    except Exception as e:
-        logger.error(f"下载图片异常: {str(e)}")
-        return False
+
+        # 登录接口返回 10004 后，前端会弹出 Cap 人机验证
+        if tab.eval(CAP_VISIBLE):
+            if solved:
+                continue
+            logger.info('登录需要人机验证，开始处理')
+            solve_cap(tab, label='登录验证', retries=cap_retries,
+                      wait_seconds=cap_timeout, stop_when=on_dashboard)
+            solved = True
+            continue
+
+        toasts = read_toasts(tab)
+        for toast in toasts:
+            if '密码错误' in toast or '用户名或密码' in toast:
+                raise RuntimeError('用户名或密码错误')
+            if '验证' in toast and '失败' in toast and '人机' not in toast:
+                raise RuntimeError(f'登录被拦截: {toast}')
+    raise RuntimeError('登录超时，未跳转到面板')
 
 
-def get_url_from_style(style):
-    return re.search(r'url\(["\']?(.*?)["\']?\)', style).group(1)
+# ---------------------------------------------------------------- 签到
+
+def claim_checkin(tab, reward='point', cap_retries=4, cap_timeout=120):
+    """执行一次签到，返回 (success, already_done, message, points)。"""
+    tab.goto(EARN_URL, wait=5)
+    if not tab.wait_for(f'!!document.querySelector("{TASK_BTN}")', timeout=40):
+        raise RuntimeError('赚取积分页未渲染出签到按钮')
+
+    tasks, err = read_tasks(tab)
+    if err:
+        raise RuntimeError(f'读取任务失败: {err}')
+    task = find_checkin_task(tasks)
+    if not task:
+        raise RuntimeError('任务列表里没有「每日签到」')
+    status = task.get('Status')
+    if status == 2:
+        return True, True, '今日已签到', read_points(tab)
+    if status != 1:
+        return False, False, f'签到不可用（Status={status}）', read_points(tab)
+
+    points_before = read_points(tab)
+    logger.info(f'签到前积分: {points_before}')
+
+    # 打开签到弹窗
+    if not tab.click_element(TASK_BTN):
+        raise RuntimeError('点击签到入口失败')
+    if not tab.wait_for(f'document.querySelectorAll("{REWARD_BTN}").length > 0', timeout=20):
+        raise RuntimeError('签到弹窗未出现奖励选项')
+    time.sleep(random.uniform(0.6, 1.2))
+
+    index = REWARD_TYPES.get(reward, 0)
+    labels = tab.eval(f'[...document.querySelectorAll("{REWARD_BTN}")]'
+                      '.map(function(e){return (e.innerText||"").replace(/\\s+/g," ").trim()})')
+    logger.info(f'可选奖励: {labels}')
+    if len(labels or []) <= index:
+        raise RuntimeError(f'没有第 {index + 1} 个奖励选项')
+    if not tab.click_element(REWARD_BTN, index):
+        raise RuntimeError('点击奖励选项失败')
+    logger.info(f'已选择奖励: {labels[index]}')
+
+    done_expr = ("(function(){var t=document.querySelector('.daily-check-in__title');"
+                 "return !!(t && /已签到|已领取/.test(t.textContent||''));})()")
+    token = solve_cap(tab, label='签到验证', retries=cap_retries,
+                      wait_seconds=cap_timeout, stop_when=done_expr)
+
+    # 等页面把签到结果落定
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        time.sleep(2)
+        state = read_modal_state(tab)
+        toasts = read_toasts(tab)
+        if any('已经领取过' in t for t in toasts):
+            return True, True, '今日已签到（服务端提示已领取）', read_points(tab)
+        if state.get('title') and ('已签到' in state['title'] or '已领取' in state['title']):
+            points_after = read_points(tab)
+            logger.info(f'签到成功，积分: {points_before} -> {points_after}')
+            return True, False, '签到成功', points_after
+        if '已完成' in (state.get('task') or ''):
+            points_after = read_points(tab)
+            return True, False, '签到成功', points_after
+        if any('签到成功' in t for t in toasts):
+            points_after = read_points(tab)
+            return True, False, '签到成功', points_after
+
+    # 兜底：用接口二次确认（也覆盖「页面卡在验证但仍成功」的情况）
+    tasks, err = read_tasks(tab)
+    task = find_checkin_task(tasks)
+    if task and task.get('Status') == 2:
+        return True, False, '签到成功（接口确认）', read_points(tab)
+
+    if token:
+        # 页面没自动重提交时，直接带 cap_token 打接口
+        result = tab.fetch_json(f'{API}/user/reward/tasks', method='POST',
+                                body={'task_name': '每日签到', 'reward': reward, 'cap_token': token})
+        payload = result.get('json') or {}
+        code = payload.get('code')
+        if code == 200:
+            return True, False, '签到成功（接口提交）', read_points(tab)
+        if code == 30107:
+            return True, True, '今日已签到（服务端提示已领取）', read_points(tab)
+        return False, False, f"提交失败 code={code} {payload.get('message', '')}", read_points(tab)
+
+    return False, False, '未能确认签到结果', read_points(tab)
 
 
-def get_width_from_style(style):
-    return re.search(r'width:\s*([\d.]+)px', style).group(1)
+# ---------------------------------------------------------------- 单账号
 
-
-def get_height_from_style(style):
-    return re.search(r'height:\s*([\d.]+)px', style).group(1)
-
-# --- 修复3：process_captcha 需要使用全局变量 ---
-def process_captcha():
-    # 声明使用全局变量，防止报错
-    global ocr, det, wait, driver
-    
+def sign_in_account(user, pwd, reward='point', headless=False, debug=False,
+                    cap_retries=4, cap_timeout=120):
+    chrome = None
+    tab = None
+    masked = mask_account(user)
+    started = time.time()
     try:
-        download_captcha_img()
-        if check_captcha():
-            logger.info("开始识别验证码")
-            captcha = cv2.imread("temp/captcha.jpg")
-            with open("temp/captcha.jpg", 'rb') as f:
-                captcha_b = f.read()
-            bboxes = det.detection(captcha_b)
-            result = dict()
-            for i in range(len(bboxes)):
-                x1, y1, x2, y2 = bboxes[i]
-                spec = captcha[y1:y2, x1:x2]
-                cv2.imwrite(f"temp/spec_{i + 1}.jpg", spec)
-                for j in range(3):
-                    similarity, matched = compute_similarity(f"temp/sprite_{j + 1}.jpg", f"temp/spec_{i + 1}.jpg")
-                    similarity_key = f"sprite_{j + 1}.similarity"
-                    position_key = f"sprite_{j + 1}.position"
-                    if similarity_key in result.keys():
-                        if float(result[similarity_key]) < similarity:
-                            result[similarity_key] = similarity
-                            result[position_key] = f"{int((x1 + x2) / 2)},{int((y1 + y2) / 2)}"
-                    else:
-                        result[similarity_key] = similarity
-                        result[position_key] = f"{int((x1 + x2) / 2)},{int((y1 + y2) / 2)}"
-            if check_answer(result):
-                for i in range(3):
-                    similarity_key = f"sprite_{i + 1}.similarity"
-                    position_key = f"sprite_{i + 1}.position"
-                    positon = result[position_key]
-                    logger.info(f"图案 {i + 1} 位于 ({positon})，匹配率：{result[similarity_key]}")
-                    slideBg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
-                    style = slideBg.get_attribute("style")
-                    x, y = int(positon.split(",")[0]), int(positon.split(",")[1])
-                    width_raw, height_raw = captcha.shape[1], captcha.shape[0]
-                    width, height = float(get_width_from_style(style)), float(get_height_from_style(style))
-                    x_offset, y_offset = float(-width / 2), float(-height / 2)
-                    final_x, final_y = int(x_offset + x / width_raw * width), int(y_offset + y / height_raw * height)
-                    ActionChains(driver).move_to_element_with_offset(slideBg, final_x, final_y).click().perform()
-                confirm = wait.until(
-                    EC.element_to_be_clickable((By.XPATH, '//*[@id="tcStatus"]/div[2]/div[2]/div/div')))
-                logger.info("提交验证码")
-                confirm.click()
-                time.sleep(5)
-                result = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="tcOperation"]')))
-                if result.get_attribute("class") == 'tc-opera pointer show-success':
-                    logger.info("验证码通过")
-                    return
-                else:
-                    logger.error("验证码未通过，正在重试")
-            else:
-                logger.error("验证码识别失败，正在重试")
-        else:
-            logger.error("当前验证码识别率低，尝试刷新")
-            
-        # 确保在 iframe 内能找到 reload 元素，或者逻辑要切出去
-        # 原逻辑未切换 frame，直接找 reload，这可能导致找不到元素报错
-        # 简单修复：包裹在 try-except 中
-        try:
-             reload = driver.find_element(By.XPATH, '//*[@id="reload"]')
-             time.sleep(2)
-             reload.click()
-             time.sleep(5)
-             process_captcha()
-        except:
-             pass
+        logger.info(f'[{masked}] 启动浏览器')
+        chrome = Chrome(headless=headless and not debug)
+        tab = chrome.new_tab()
 
-    except TimeoutException:
-        logger.error("获取验证码图片失败")
-    except Exception as e:
-        logger.error(f"处理验证码时发生错误: {e}") # 打印具体错误，方便调试
+        logger.info(f'[{masked}] 登录')
+        login(tab, user, pwd, cap_retries=cap_retries, cap_timeout=cap_timeout)
 
+        logger.info(f'[{masked}] 进入签到页')
+        success, already, message, points = claim_checkin(
+            tab, reward=reward, cap_retries=cap_retries, cap_timeout=cap_timeout)
 
-def download_captcha_img():
-    # 声明使用全局 wait
-    global wait
-    
-    if os.path.exists("temp"):
-        for filename in os.listdir("temp"):
-            file_path = os.path.join("temp", filename)
-            if os.path.isfile(file_path) or os.path.islink(file_path):
-                os.remove(file_path)
-    slideBg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
-    img1_style = slideBg.get_attribute("style")
-    img1_url = get_url_from_style(img1_style)
-    logger.info("开始下载验证码图片(1): " + img1_url)
-    download_image(img1_url, "captcha.jpg")
-    sprite = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="instruction"]/div/img')))
-    img2_url = sprite.get_attribute("src")
-    logger.info("开始下载验证码图片(2): " + img2_url)
-    download_image(img2_url, "sprite.jpg")
-
-
-def check_captcha() -> bool:
-    # 声明使用全局 ocr
-    global ocr
-    
-    try:
-        raw = cv2.imread("temp/sprite.jpg")
-        if raw is None: return False
-        
-        gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
-        laplacian = cv2.Laplacian(gray, cv2.CV_64F).var()
-        if laplacian < 50: return False
-            
-        h, w = raw.shape[:2]
-        for i in range(3):
-            w_segment = w // 3
-            start_x = max(0, w_segment * i + 2)
-            end_x = min(w, w_segment * (i + 1) - 2)
-            temp = raw[:, start_x:end_x]
-            cv2.imwrite(f"temp/sprite_{i + 1}.jpg", temp)
-            
-            with open(f"temp/sprite_{i + 1}.jpg", mode="rb") as f:
-                temp_rb = f.read()
-            try:
-                result = ocr.classification(temp_rb)
-                if result in ["0", "1"]: return False
-            except Exception:
-                return False
-        return True
-    except Exception:
-        return False
-
-
-def check_answer(d: dict) -> bool:
-    flipped = dict()
-    for key in d.keys():
-        flipped[d[key]] = key
-    if len(d.values()) != len(flipped.keys()):
-        return False
-    return True
-
-
-def preprocess_image(image):
-    blurred = cv2.GaussianBlur(image, (5, 5), 0)
-    thresh = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    morph = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
-    return morph
-
-def compute_similarity(img1_path, img2_path):
-    img1 = cv2.imread(img1_path, cv2.IMREAD_GRAYSCALE)
-    img2 = cv2.imread(img2_path, cv2.IMREAD_GRAYSCALE)
-    if img1 is None or img2 is None: return 0.0, 0
-    
-    scale = 100.0 / max(img1.shape) if max(img1.shape) > 100 else 1.0
-    img1 = cv2.resize(img1, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    scale = 100.0 / max(img2.shape) if max(img2.shape) > 100 else 1.0
-    img2 = cv2.resize(img2, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    
-    img1 = preprocess_image(img1)
-    img2 = preprocess_image(img2)
-
-    try:
-        sift = cv2.SIFT_create()
-        kp1, des1 = sift.detectAndCompute(img1, None)
-        kp2, des2 = sift.detectAndCompute(img2, None)
-        if des1 is None or des2 is None: return 0.0, 0
-
-        flann = cv2.FlannBasedMatcher(dict(algorithm=1, trees=5), dict(checks=50))
-        matches = flann.knnMatch(des1, des2, k=2)
-        good = [m for m, n in matches if m.distance < 0.7 * n.distance]
-        
-        if len(good) == 0: return 0.0, 0
-        feature_factor = min(1.0, len(kp1) / 100.0, len(kp2) / 100.0)
-        match_ratio = len(good) / min(len(des1), len(des2))
-        return match_ratio * 0.7 + feature_factor * 0.3, len(good)
-    except Exception:
-        return 0.0, 0
-
-
-def sign_in_account(user, pwd, debug=False, headless=False):
-    timeout = 15
-    driver = None
-    
-    # --- 修复4：声明全局变量，以便 process_captcha 调用 ---
-    global ocr, det, wait 
-    
-    try:
-        logger.info(f"开始处理账户: {user}")
-        if not debug:
-            time.sleep(random.randint(5, 10))
-        
-        logger.info("初始化 ddddocr")
-        ocr = ddddocr.DdddOcr(ocr=True, show_ad=False)
-        det = ddddocr.DdddOcr(det=True, show_ad=False)
-        
-        logger.info("初始化 Selenium")
-        driver = init_selenium(debug=debug, headless=headless)
-        
-        # 临时将 driver 设为全局，供 process_captcha 使用
-        globals()['driver'] = driver 
-        
-        try:
-            with open("stealth.min.js", mode="r") as f: js = f.read()
-            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
-        except: pass
-        
-        logger.info("发起登录请求")
-        driver.get("https://app.rainyun.com/auth/login")
-        wait = WebDriverWait(driver, timeout)
-        
-        # 登录流程
-        username = wait.until(EC.visibility_of_element_located((By.NAME, 'login-field')))
-        password = wait.until(EC.visibility_of_element_located((By.NAME, 'login-password')))
-        try:
-            login_button = wait.until(EC.element_to_be_clickable((By.XPATH, '//*[@id="app"]/div[1]/div[1]/div/div[2]/fade/div/div/span/form/button')))
-        except:
-            login_button = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[type="submit"]')))
-            
-        username.clear()
-        password.clear()
-        username.send_keys(user)
-        time.sleep(0.5)
-        password.send_keys(pwd)
-        time.sleep(0.5)
-        driver.execute_script("arguments[0].click();", login_button)
-        
-        # 登录验证码
-        try:
-            wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
-            logger.warning("触发验证码！")
-            driver.switch_to.frame("tcaptcha_iframe_dy")
-            process_captcha()
-        except TimeoutException:
-            logger.info("未触发验证码")
-        
-        time.sleep(5)
-        driver.switch_to.default_content()
-        
-        if "dashboard" in driver.current_url:
-            logger.info("登录成功！")
-            logger.info("正在转到赚取积分页")
-            
-            # --- 修复5：给点击操作增加稳定性 ---
-            for _ in range(3):
-                try:
-                    driver.get("https://app.rainyun.com/account/reward/earn")
-                    wait.until(EC.presence_of_element_located((By.TAG_NAME, 'body')))
-                    time.sleep(3)
-
-                    try:
-                        # 限定在“每日签到”这一行查找对应的按钮/状态，避免其它行干扰
-                        claim_btns = driver.find_elements(By.XPATH, "//span[contains(text(),'每日签到')]/following::a[contains(@href,'/account/reward/earn')][1]")
-                        if any(el.is_displayed() for el in claim_btns):
-                            logger.info("检测到‘每日签到’行的‘领取奖励’，进入签到流程")
-                        else:
-                            completed = driver.find_elements(By.XPATH, "//span[contains(text(),'每日签到')]/following::span[contains(text(),'已完成')][1]")
-                            if any(el.is_displayed() for el in completed):
-                                logger.info("‘每日签到’显示已完成，跳过当前账号")
-                                try:
-                                    points_raw = driver.find_element(By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-                                    current_points = int(''.join(re.findall(r'\d+', points_raw)))
-                                except:
-                                    current_points = 0
-                                return True, user, current_points, None
-                    except Exception:
-                        pass
-
-                    strategies = [
-                        (By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a'),
-                        (By.XPATH, '//a[contains(@href, "earn") and contains(text(), "赚取")]'),
-                        (By.CSS_SELECTOR, 'a[href*="earn"]')
-                    ]
-                    
-                    earn = None
-                    for by, selector in strategies:
-                        try:
-                            earn = wait.until(EC.element_to_be_clickable((by, selector)))
-                            break
-                        except: continue
-                    
-                    if earn:
-                        driver.execute_script("arguments[0].scrollIntoView(true);", earn)
-                        time.sleep(1)
-                        logger.info("点击赚取积分")
-                        driver.execute_script("arguments[0].click();", earn)
-                        
-                        # --- 核心修复：点击后等待，确保验证码 iframe 有时间加载 ---
-                        logger.info("等待验证码加载（如果有）...")
-                        
-                        try:
-                            WebDriverWait(driver, 15, poll_frequency=0.25).until(
-                                EC.visibility_of_element_located((By.ID, "tcaptcha_iframe_dy"))
-                            )
-                            wait.until(EC.frame_to_be_available_and_switch_to_it((By.ID, "tcaptcha_iframe_dy")))
-                            logger.info("处理验证码")
-                            process_captcha()
-                            driver.switch_to.default_content()
-                        except TimeoutException:
-                            logger.info("未触发验证码，继续")
-                            driver.switch_to.default_content()
-                        except Exception as e:
-                            logger.error(f"验证码处理过程出错: {e}")
-                            driver.switch_to.default_content()
-                        
-                        logger.info("赚取积分操作完成")
-                        break
-                    else:
-                        driver.refresh()
-                        time.sleep(3)
-                except Exception as e:
-                    logger.error(f"出错: {e}")
-                    time.sleep(3)
-            
-            driver.implicitly_wait(5)
-            # 简单的积分获取（不对比，保持原逻辑）
-            try:
-                points_raw = driver.find_element(By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-                current_points = int(''.join(re.findall(r'\d+', points_raw)))
-                logger.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
-            except:
-                current_points = 0
-                
-            logger.info("任务执行成功！")
-            return True, user, current_points, None
-        else:
-            return False, user, 0, "登录失败"
-
-    except Exception as e:
-        logger.error(f"异常: {str(e)}", exc_info=True)
-        return False, user, 0, str(e)
+        cost = time.time() - started
+        logger.info(f'[{masked}] {message}，积分 {points}，耗时 {cost:.1f}s')
+        if debug:
+            tab.screenshot(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        f'debug_{masked.replace("*", "x")}.png'))
+        return {
+            'username': masked,
+            'status': success,
+            'already_done': already,
+            'message': message,
+            'points': points,
+        }
+    except Exception as exc:
+        logger.error(f'[{masked}] 执行失败: {exc}')
+        if debug and tab:
+            tab.screenshot(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        f'debug_{masked.replace("*", "x")}_err.png'))
+        return {'username': masked, 'status': False, 'already_done': False,
+                'message': str(exc)[:160], 'points': None}
     finally:
-        if driver:
-            try: driver.quit()
-            except: pass
+        if tab:
+            tab.close()
+        if chrome:
+            chrome.close()
 
-if __name__ == "__main__":
-    is_github_actions = os.environ.get("GITHUB_ACTIONS", "false") == "true"
-    debug = os.environ.get('DEBUG', 'false').lower() == 'true'
-    headless = os.environ.get('HEADLESS', 'false').lower() == 'true'
-    if is_github_actions: headless = True
-    
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-    logger = logging.getLogger(__name__)
-    
-    ocr = None
-    det = None
-    wait = None
 
-    ver = "2.2 (Fix)"
-    logger.info("------------------------------------------------------------------")
-    logger.info(f"雨云自动签到工作流 v{ver}")
-    logger.info("------------------------------------------------------------------")
-    
-    accounts = []
-    users_env = os.environ.get("RAINYUN_USER", "")
-    passwords_env = os.environ.get("RAINYUN_PASS", "")
-    users = [user.strip() for user in users_env.split('\n') if user.strip()]
-    passwords = [pwd.strip() for pwd in passwords_env.split('\n') if pwd.strip()]
-    
-    if len(users) == len(passwords) and len(users) > 0:
-        for user, pwd in zip(users, passwords):
-            accounts.append((user, pwd))
-    else:
-        logger.error("未找到有效账户配置或数量不匹配")
-        exit(1)
-    
+# ---------------------------------------------------------------- 入口
+
+def parse_accounts():
+    users = [u.strip() for u in (os.environ.get('RAINYUN_USER', '') or '').replace('\r', '').split('\n') if u.strip()]
+    pwds = [p.strip() for p in (os.environ.get('RAINYUN_PASS', '') or '').replace('\r', '').split('\n') if p.strip()]
+    if not users or not pwds:
+        raise ValueError('未配置 RAINYUN_USER / RAINYUN_PASS')
+    if len(users) != len(pwds):
+        raise ValueError(f'账号数({len(users)})与密码数({len(pwds)})不一致')
+    return list(zip(users, pwds))
+
+
+def run_all():
+    accounts = parse_accounts()
+    only = _env_int('CHECKIN_ACCOUNT_INDEX', 0)
+    if only:
+        if only > len(accounts):
+            raise ValueError(f'CHECKIN_ACCOUNT_INDEX={only} 超出账号数 {len(accounts)}')
+        accounts = [accounts[only - 1]]
+        logger.info(f'单账号模式：只执行第 {only} 个账号')
+
+    reward = (os.environ.get('REWARD', 'point') or 'point').strip().lower()
+    if reward not in REWARD_TYPES:
+        logger.warning(f'REWARD={reward} 无效，回退 point')
+        reward = 'point'
+    headless = (os.environ.get('HEADLESS', 'false') or '').strip().lower() in ('1', 'true', 'yes')
+    debug = (os.environ.get('DEBUG', 'false') or '').strip().lower() in ('1', 'true', 'yes')
+    retries = _env_int('MAX_RETRIES', 2)
+    cap_retries = _env_int('CAP_CLICK_RETRIES', 4, minimum=1)
+    cap_timeout = _env_int('CHECKIN_TIMEOUT', 120, minimum=30)
+
+    logger.info(f'共 {len(accounts)} 个账号，奖励类型 {reward}，重试上限 {retries}')
+
     results = []
-    for i, (user, pwd) in enumerate(accounts, 1):
-        logger.info(f"\n=== 开始处理第 {i} 个账户: {user} ===")
-        result = sign_in_account(user, pwd, debug=debug, headless=headless)
+    for idx, (user, pwd) in enumerate(accounts, 1):
+        logger.info(f'===== 账号 {idx}/{len(accounts)} =====')
+        attempt = 0
+        result = None
+        while attempt <= retries:
+            if attempt:
+                wait = random.randint(20, 40)
+                logger.info(f'第 {attempt} 次重试，等待 {wait}s')
+                time.sleep(wait)
+            result = sign_in_account(user, pwd, reward=reward, headless=headless, debug=debug,
+                                     cap_retries=cap_retries, cap_timeout=cap_timeout)
+            if result['status']:
+                break
+            attempt += 1
         results.append(result)
-        logger.info(f"=== 第 {i} 个账户处理完成 ===\n")
-    
-    # 生成统一通知
-    success_count = sum(1 for r in results if r[0])
-    total_count = len(results)
-    
-    if success_count == total_count:
-        notification_title = f"✅ 雨云自动签到完成 - 全部成功"
-    elif success_count > 0:
-        notification_title = f"⚠️ 雨云自动签到完成 - 部分成功 ({success_count}/{total_count})"
+
+    ok = sum(1 for r in results if r['status'])
+    logger.info(f'完成：{ok}/{len(results)} 成功')
+    return results
+
+
+NOTIFY_KEYS = (
+    'PUSH_PLUS_TOKEN', 'PUSH_PLUS_USER', 'SMTP_SERVER', 'SMTP_EMAIL', 'SMTP_PASSWORD',
+    'BARK_PUSH', 'DD_BOT_TOKEN', 'DD_BOT_SECRET', 'FSKEY', 'TG_BOT_TOKEN', 'TG_USER_ID',
+    'PUSH_KEY', 'GOBOT_URL', 'GOTIFY_URL', 'IGOT_URL', 'QMSG_KEY', 'QQ_SKEY', 'QQ_MODE',
+    'WEBHOOK_URL', 'PUSHDEER_URL', 'CHRONOCAT_URL', 'WEBHOOK_METHOD', 'NTFY_TOPIC',
+    'SYNOLOGY_URL', 'GITHUB_PROXY',
+)
+
+
+def has_notify_channel():
+    return any((os.environ.get(key) or '').strip() for key in NOTIFY_KEYS)
+
+
+def send_notification(results):
+    if notify_send is None:
+        logger.warning('未加载 notify.py，跳过通知')
+        return False
+    if not has_notify_channel():
+        logger.warning('未配置任何推送渠道，跳过通知（可用 PUSH_PLUS_TOKEN / SMTP_* / TG_BOT_TOKEN 等）')
+        return False
+    total = len(results)
+    ok = sum(1 for r in results if r['status'])
+    fresh = sum(1 for r in results if r['status'] and not r['already_done'])
+    if ok == total:
+        mark = '✅'
+    elif ok == 0:
+        mark = '❌'
     else:
-        notification_title = f"❌ 雨云自动签到完成 - 全部失败"
-    
-    notification_content = f"雨云自动签到结果汇总：\n\n总账户数: {total_count}\n成功账户数: {success_count}\n失败账户数: {total_count - success_count}\n\n详细结果：\n"
-    
-    for i, (success, user, points, error_msg) in enumerate(results, 1):
-        if success:
-            notification_content += f"{i}. ✅ {user}\n   积分: {points} | 约 {points / 2000:.2f} 元\n"
+        mark = '⚠️'
+    title = f'{mark} 雨云签到 {ok}/{total} 成功'
+    lines = [
+        f"运行时间: {beijing_now().strftime('%Y-%m-%d %H:%M')}",
+        f'成功 {ok} | 失败 {total - ok} | 今日新领取 {fresh}',
+        '',
+    ]
+    for i, r in enumerate(results, 1):
+        if r['status']:
+            tag = '（今日已签到）' if r['already_done'] else ''
+            lines.append(f"{i}. {r['username']}: ✅ {r['message']}{tag} 积分 {r['points']}")
         else:
-            notification_content += f"{i}. ❌ {user}\n   错误: {error_msg}\n"
-    
-    # 发送统一通知
+            lines.append(f"{i}. {r['username']}: ❌ {r['message']}")
+    if os.environ.get('GITHUB_RUN_URL'):
+        lines.append('')
+        lines.append(f"日志: {os.environ['GITHUB_RUN_URL']}")
     try:
-        send(notification_title, notification_content)
-        logger.info("统一通知发送成功")
-    except Exception as e:
-        logger.error(f"发送通知失败: {e}")
+        notify_send(title, '\n'.join(lines))
+        return True
+    except Exception as exc:
+        logger.error(f'发送通知失败: {exc}')
+        return False
+
+
+def main():
+    logging.basicConfig(level=logging.INFO,
+                        format='%(asctime)s - %(levelname)s - %(message)s')
+    version = '3.0 (Cap PoW)'
+    logger.info('-' * 62)
+    logger.info(f'雨云自动签到 v{version}')
+    logger.info('-' * 62)
+
+    try:
+        results = run_all()
+    except Exception as exc:
+        logger.error(f'任务启动失败: {exc}')
+        sys.exit(1)
+
+    notify_enabled = (os.environ.get('NOTIFY_ENABLED', 'true') or '').strip().lower() != 'false'
+    only_fail = (os.environ.get('NOTIFY_ONLY_FAILURE', 'false') or '').strip().lower() == 'true'
+    failed = [r for r in results if not r['status']]
+    if notify_enabled and not (only_fail and not failed):
+        send_notification(results)
+
+    if len(failed) == len(results):
+        logger.error('所有账号签到失败')
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
