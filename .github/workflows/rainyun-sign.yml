@@ -49,11 +49,21 @@ jobs:
       - name: 安装 Chrome 与 xvfb
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget gnupg xvfb fonts-noto-cjk
-          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
-          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
-          sudo apt-get update
-          sudo apt-get install -y google-chrome-stable
+          sudo apt-get install -y xvfb fonts-noto-cjk
+
+          # runner 镜像通常已自带 Chrome，只有缺失时才安装。
+          # 注意 gpg 在非交互环境会尝试打开 /dev/tty 而失败，必须加 --batch --yes。
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
+              | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/google-chrome.gpg
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+              | sudo tee /etc/apt/sources.list.d/google-chrome.list > /dev/null
+            sudo apt-get update
+            sudo apt-get install -y google-chrome-stable
+          fi
+
+          (google-chrome --version || chromium --version || chromium-browser --version) 2>&1
+          xvfb-run --help >/dev/null && echo "xvfb ok"
 
       - name: 执行签到
         env:
@@ -81,6 +91,17 @@ jobs:
           PUSH_KEY: ${{ secrets.PUSH_KEY }}
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: xvfb-run -a --server-args="-screen 0 1260x900x24" python rainyun.py
+
+      - name: 上传调试信息
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rainyun-debug
+          path: |
+            debug_*.png
+            *.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: 清理临时文件
         if: always()

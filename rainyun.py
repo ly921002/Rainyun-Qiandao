@@ -332,6 +332,19 @@ def sign_in_account(user, pwd, reward='point', headless=False, debug=False,
     tab = None
     masked = mask_account(user)
     started = time.time()
+    shot_dir = os.path.dirname(os.path.abspath(__file__))
+
+    def shot(tag):
+        """失败时也留一张截图，便于在 CI 里排查。"""
+        if not tab:
+            return
+        name = f'debug_{masked.replace("*", "x")}_{tag}.png'
+        try:
+            tab.screenshot(os.path.join(shot_dir, name))
+            logger.info(f'[{masked}] 截图已保存: {name}')
+        except Exception:
+            pass
+
     try:
         logger.info(f'[{masked}] 启动浏览器')
         chrome = Chrome(headless=headless and not debug)
@@ -347,8 +360,7 @@ def sign_in_account(user, pwd, reward='point', headless=False, debug=False,
         cost = time.time() - started
         logger.info(f'[{masked}] {message}，积分 {points}，耗时 {cost:.1f}s')
         if debug:
-            tab.screenshot(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                        f'debug_{masked.replace("*", "x")}.png'))
+            shot('ok')
         return {
             'username': masked,
             'status': success,
@@ -358,9 +370,7 @@ def sign_in_account(user, pwd, reward='point', headless=False, debug=False,
         }
     except Exception as exc:
         logger.error(f'[{masked}] 执行失败: {exc}')
-        if debug and tab:
-            tab.screenshot(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                        f'debug_{masked.replace("*", "x")}_err.png'))
+        shot('err')
         return {'username': masked, 'status': False, 'already_done': False,
                 'message': str(exc)[:160], 'points': None}
     finally:
